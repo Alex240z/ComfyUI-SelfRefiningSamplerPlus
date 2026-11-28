@@ -184,6 +184,7 @@ function attachStepEditor(node, config) {
         "width: 100%",
         "min-height: 174px",
         "box-sizing: border-box",
+        "overflow: hidden",
         "background: #1a1d24",
         "border: 1px solid #2e3440",
         "border-radius: 6px",
@@ -192,7 +193,7 @@ function attachStepEditor(node, config) {
         "font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
     ].join(";");
 
-    // Header: Title + Presets
+    // Header: Title + Presets (buttons when wide, compact dropdown when narrow)
     const header = document.createElement("div");
     header.style.cssText = [
         "display: flex",
@@ -202,14 +203,41 @@ function attachStepEditor(node, config) {
         "margin-bottom: 4px",
         "font-size: 11px",
         "color: #d8dee9",
+        "min-width: 0",
     ].join(";");
 
     const titleEl = document.createElement("span");
     titleEl.textContent = title;
-    titleEl.style.cssText = `font-weight: 600; color: ${color}; white-space: nowrap;`;
+    titleEl.style.cssText = `font-weight: 600; color: ${color}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;`;
+
+    const applyPreset = (presetPts) => {
+        values = resampleToSteps(presetPts, currentSteps, isInteger, getScale());
+        commit();
+        syncInspector();
+        draw();
+    };
 
     const presetWrap = document.createElement("div");
-    presetWrap.style.cssText = "display: flex; gap: 3px; flex-wrap: nowrap; margin-left: auto;";
+    presetWrap.style.cssText = "display: flex; gap: 3px; flex-wrap: nowrap; margin-left: auto; flex-shrink: 0;";
+
+    const presetSelect = document.createElement("select");
+    presetSelect.style.cssText = [
+        "display: none",
+        "margin-left: auto",
+        "flex-shrink: 0",
+        "background: #272c36",
+        "color: #cfd6e0",
+        "border: 1px solid #3b4252",
+        "border-radius: 3px",
+        "padding: 1px 3px",
+        "font-size: 10px",
+        "font-family: inherit",
+        "cursor: pointer",
+    ].join(";");
+    const presetPlaceholder = document.createElement("option");
+    presetPlaceholder.value = "";
+    presetPlaceholder.textContent = "Preset...";
+    presetSelect.appendChild(presetPlaceholder);
 
     for (const [label, presetPts] of Object.entries(presets)) {
         const btn = document.createElement("button");
@@ -229,16 +257,27 @@ function attachStepEditor(node, config) {
         btn.addEventListener("mouseleave", () => { btn.style.background = "#272c36"; });
         btn.addEventListener("click", (e) => {
             e.stopPropagation();
-            values = resampleToSteps(presetPts, currentSteps, isInteger, getScale());
-            commit();
-            syncInspector();
-            draw();
+            applyPreset(presetPts);
         });
         presetWrap.appendChild(btn);
+
+        const opt = document.createElement("option");
+        opt.value = label;
+        opt.textContent = label;
+        presetSelect.appendChild(opt);
     }
+
+    presetSelect.addEventListener("pointerdown", (e) => e.stopPropagation());
+    presetSelect.addEventListener("change", (e) => {
+        e.stopPropagation();
+        const chosen = presets[presetSelect.value];
+        if (chosen) applyPreset(chosen);
+        presetSelect.value = "";
+    });
 
     header.appendChild(titleEl);
     header.appendChild(presetWrap);
+    header.appendChild(presetSelect);
 
     // Canvas
     const canvas = document.createElement("canvas");
@@ -257,24 +296,26 @@ function attachStepEditor(node, config) {
     footer.style.cssText = [
         "display: flex",
         "align-items: center",
-        "gap: 6px",
+        "gap: 4px",
         "margin-top: 4px",
         "font-size: 10px",
         "color: #aeb7c4",
+        "min-width: 0",
     ].join(";");
 
     const stepLabel = document.createElement("span");
-    stepLabel.style.cssText = "white-space: nowrap; min-width: 58px;";
+    stepLabel.style.cssText = "white-space: nowrap; flex-shrink: 0;";
 
     const valInput = document.createElement("input");
     valInput.type = "number";
     valInput.style.cssText = [
-        "width: 56px",
+        "width: 44px",
+        "flex-shrink: 0",
         "background: #12151a",
         "color: #eceff4",
         "border: 1px solid #3b4252",
         "border-radius: 3px",
-        "padding: 1px 4px",
+        "padding: 1px 3px",
         "font-size: 10px",
         "font-family: inherit",
     ].join(";");
@@ -290,15 +331,16 @@ function attachStepEditor(node, config) {
     if (showSnapControl) {
         const snapLbl = document.createElement("span");
         snapLbl.textContent = "Snap:";
-        snapLbl.style.cssText = "color: #8b95a5; margin-left: 4px; white-space: nowrap;";
+        snapLbl.style.cssText = "color: #8b95a5; margin-left: 2px; white-space: nowrap; flex-shrink: 0;";
 
         snapSelect = document.createElement("select");
         snapSelect.style.cssText = [
+            "flex-shrink: 0",
             "background: #272c36",
             "color: #cfd6e0",
             "border: 1px solid #3b4252",
             "border-radius: 3px",
-            "padding: 1px 3px",
+            "padding: 1px 2px",
             "font-size: 10px",
             "font-family: inherit",
             "cursor: pointer",
@@ -377,7 +419,10 @@ function attachStepEditor(node, config) {
     function syncInspector() {
         selectedStep = Math.max(0, Math.min(values.length - 1, selectedStep));
         const scale = Math.max(0, getScale());
-        stepLabel.textContent = `Step ${selectedStep}/${Math.max(0, values.length - 1)}:`;
+        const compact = (container.clientWidth || 320) < 280;
+        stepLabel.textContent = compact
+            ? `s${selectedStep}/${Math.max(0, values.length - 1)}:`
+            : `Step ${selectedStep}/${Math.max(0, values.length - 1)}:`;
         valInput.min = "0";
         valInput.max = isInteger ? String(Math.round(scale)) : scale.toFixed(2);
         valInput.step = isInteger ? "1" : (ySnapInterval > 0 ? String(ySnapInterval) : "0.01");
@@ -662,9 +707,9 @@ function attachStepEditor(node, config) {
     const domWidget = node.addDOMWidget(domWidgetName, "div", container, {
         serialize: false,
         hideOnZoom: false,
-        getMinHeight: () => 178,
+        getMinHeight: () => 200,
     });
-    domWidget.computeSize = (width) => [Math.max(300, width || 300), 178];
+    domWidget.computeSize = (width) => [Math.max(240, width || 240), 200];
 
     const backingIdx = node.widgets.indexOf(backingWidget);
     const domIdx = node.widgets.indexOf(domWidget);
@@ -673,9 +718,21 @@ function attachStepEditor(node, config) {
         node.widgets.splice(backingIdx + 1, 0, domWidget);
     }
 
-    const resizeObserver = new ResizeObserver(() => draw());
-    resizeObserver.observe(canvas);
-    syncInspector();
+    function updateResponsiveLayout() {
+        const w = container.clientWidth || 320;
+        const narrowPresets = w < 315;
+        presetWrap.style.display = narrowPresets ? "none" : "flex";
+        presetSelect.style.display = narrowPresets ? "inline-block" : "none";
+        hintEl.style.display = w < (showSnapControl ? 330 : 270) ? "none" : "inline";
+        syncInspector();
+    }
+
+    const resizeObserver = new ResizeObserver(() => {
+        updateResponsiveLayout();
+        draw();
+    });
+    resizeObserver.observe(container);
+    updateResponsiveLayout();
     requestAnimationFrame(draw);
 
     return {
@@ -863,7 +920,7 @@ app.registerExtension({
                 }
             }
 
-            this.setSize([Math.max(this.size[0], 380), Math.max(this.size[1], 680)]);
+            this.setSize([Math.max(this.size[0], 380), Math.max(this.size[1], 720)]);
             return r;
         };
 
