@@ -711,6 +711,80 @@ function attachStepEditor(node, config) {
     };
 }
 
+function getGraphLink(graph, linkId) {
+    if (!graph || linkId == null || !graph.links) return null;
+    if (typeof graph.links.get === "function") return graph.links.get(linkId);
+    return graph.links[linkId] ?? null;
+}
+
+const _hookedUpstreamWidgets = new WeakMap();
+
+function registerUpstreamListener(widget, listener) {
+    if (!widget) return;
+    let listeners = _hookedUpstreamWidgets.get(widget);
+    if (!listeners) {
+        listeners = new Set();
+        _hookedUpstreamWidgets.set(widget, listeners);
+        const origCb = widget.callback;
+        widget.callback = function (...args) {
+            const res = origCb ? origCb.apply(this, args) : undefined;
+            for (const fn of listeners) fn();
+            return res;
+        };
+    }
+    listeners.add(listener);
+}
+
+function resolveUpstreamNumeric(node, inputName, fallback, onUpstreamChange) {
+    const graph = node.graph || app.graph;
+    const inp = node.inputs?.find((i) => i.name === inputName);
+    if (inp && inp.link != null && graph) {
+        let link = getGraphLink(graph, inp.link);
+        const visited = new Set();
+        for (let depth = 0; depth < 12 && link; depth++) {
+            const origin = graph.getNodeById?.(link.origin_id);
+            if (!origin || visited.has(origin.id)) break;
+            visited.add(origin.id);
+
+            // Follow pass-through / reroute nodes (no widgets, single connected input)
+            const hasWidgets = Array.isArray(origin.widgets) && origin.widgets.length > 0;
+            if (
+                origin.type === "Reroute" ||
+                (!hasWidgets && origin.inputs?.length === 1 && origin.inputs[0].link != null)
+            ) {
+                link = getGraphLink(graph, origin.inputs[0].link);
+                continue;
+            }
+
+            if (hasWidgets) {
+                const isNum = (w) => w && w.value !== undefined && w.value !== null && w.value !== "" && Number.isFinite(Number(w.value));
+                let targetW =
+                    origin.widgets.find((w) => w.name === inputName && isNum(w)) ||
+                    origin.widgets.find((w) => ["value", "int", "float", "number", "Value", "Xi"].includes(w.name) && isNum(w));
+                if (!targetW) {
+                    const slotWidget = origin.widgets[link.origin_slot];
+                    if (isNum(slotWidget)) targetW = slotWidget;
+                }
+                if (!targetW) {
+                    const numericWidgets = origin.widgets.filter(isNum);
+                    if (numericWidgets.length === 1) targetW = numericWidgets[0];
+                }
+                if (targetW) {
+                    if (onUpstreamChange) registerUpstreamListener(targetW, onUpstreamChange);
+                    return Number(targetW.value);
+                }
+            }
+            break;
+        }
+    }
+
+    const localW = node.widgets?.find((x) => x.name === inputName);
+    if (localW && Number.isFinite(Number(localW.value))) {
+        return Number(localW.value);
+    }
+    return fallback;
+}
+
 app.registerExtension({
     name: "SelfRefiningSamplerPlus.CurveEditor",
     async beforeRegisterNodeDef(nodeType, nodeData) {
@@ -720,10 +794,10 @@ app.registerExtension({
         nodeType.prototype.onNodeCreated = function () {
             const r = origOnNodeCreated ? origOnNodeCreated.apply(this, arguments) : undefined;
 
-            const getWidgetVal = (name, fallback) => {
-                const w = this.widgets?.find((x) => x.name === name);
-                return w ? w.value : fallback;
-            };
+            const notifyUpstream = () => this._srpSyncUpstream?.();
+            const getSteps = () => Math.max(1, Math.round(resolveUpstreamNumeric(this, "steps", 20, notifyUpstream)));
+            const getMaxSubsteps = () => Math.max(0, Math.round(resolveUpstreamNumeric(this, "max_substeps", 3, notifyUpstream)));
+            const getPerturbScale = () => Math.max(0, resolveUpstreamNumeric(this, "perturb_strength_scale", 1.0, notifyUpstream));
 
             const subEditor = attachStepEditor(this, {
                 backingWidgetName: "substeps_curve",
@@ -734,8 +808,8 @@ app.registerExtension({
                 barHoverColor: "rgba(78, 168, 222, 0.78)",
                 presets: SUBSTEPS_PRESETS,
                 defaultPoints: SUBSTEPS_PRESETS.Paper,
-                getSteps: () => Number(getWidgetVal("steps", 20)),
-                getScale: () => Number(getWidgetVal("max_substeps", 3)),
+                getSteps,
+                getScale: getMaxSubsteps,
                 isInteger: true,
                 showSnapControl: false,
                 showUnitRefLine: false,
@@ -750,14 +824,32 @@ app.registerExtension({
                 barHoverColor: "rgba(244, 162, 97, 0.68)",
                 presets: PERTURB_PRESETS,
                 defaultPoints: PERTURB_PRESETS.Full,
-                getSteps: () => Number(getWidgetVal("steps", 20)),
-                getScale: () => Number(getWidgetVal("perturb_strength_scale", 1.0)),
+                getSteps,
+                getScale: getPerturbScale,
                 isInteger: false,
                 showSnapControl: true,
                 showUnitRefLine: true,
             });
 
             this._srpEditors = [subEditor, perturbEditor].filter(Boolean);
+            this._srpLastResolved = {
+                steps: getSteps(),
+                maxSub: getMaxSubsteps(),
+                perturbScale: getPerturbScale(),
+            };
+
+            this._srpSyncUpstream = () => {
+                const s = getSteps();
+                const m = getMaxSubsteps();
+                const p = getPerturbScale();
+                const prev = this._srpLastResolved;
+                if (s !== prev.steps || m !== prev.maxSub || Math.abs(p - prev.perturbScale) > 1e-6) {
+                    prev.steps = s;
+                    prev.maxSub = m;
+                    prev.perturbScale = p;
+                    this._srpEditors?.forEach((ed) => ed.onStepsOrScaleChanged());
+                }
+            };
 
             for (const watchName of ["steps", "max_substeps", "perturb_strength_scale"]) {
                 const w = this.widgets?.find((x) => x.name === watchName);
@@ -765,7 +857,7 @@ app.registerExtension({
                     const origCb = w.callback;
                     w.callback = (...args) => {
                         const res = origCb ? origCb.apply(w, args) : undefined;
-                        this._srpEditors?.forEach((ed) => ed.onStepsOrScaleChanged());
+                        this._srpSyncUpstream();
                         return res;
                     };
                 }
@@ -779,7 +871,21 @@ app.registerExtension({
         nodeType.prototype.onConfigure = function () {
             const r = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
             this._srpEditors?.forEach((ed) => ed.syncFromWidget());
+            this._srpSyncUpstream?.();
             return r;
+        };
+
+        const origOnConnectionsChange = nodeType.prototype.onConnectionsChange;
+        nodeType.prototype.onConnectionsChange = function () {
+            const r = origOnConnectionsChange ? origOnConnectionsChange.apply(this, arguments) : undefined;
+            this._srpSyncUpstream?.();
+            return r;
+        };
+
+        const origOnDrawForeground = nodeType.prototype.onDrawForeground;
+        nodeType.prototype.onDrawForeground = function () {
+            this._srpSyncUpstream?.();
+            return origOnDrawForeground ? origOnDrawForeground.apply(this, arguments) : undefined;
         };
     },
 });
