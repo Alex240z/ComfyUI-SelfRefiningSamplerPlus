@@ -105,15 +105,27 @@ function evalLinear(pts, t) {
     return pts[pts.length - 1][1];
 }
 
+const MIN_STEPS = 1;
+const MAX_STEPS = 1000;
+const MAX_SUBSTEPS = 20;
+const MAX_PERTURB_SCALE = 10.0;
+
+function clampSteps(numSteps, fallback = 20) {
+    const num = Number(numSteps);
+    if (!Number.isFinite(num)) return fallback;
+    return Math.max(MIN_STEPS, Math.min(MAX_STEPS, Math.round(num)));
+}
+
 function resampleToSteps(pts, numSteps, isInteger, scale) {
-    const n = Math.max(1, Math.round(numSteps));
+    const n = clampSteps(numSteps, 20);
     const denom = Math.max(1, n - 1);
+    const safeScale = Number.isFinite(scale) && scale > 0 ? scale : 0;
     const out = new Array(n);
     for (let i = 0; i < n; i++) {
         const t = n > 1 ? i / denom : 0;
         let y = Math.max(0, Math.min(1, evalLinear(pts, t)));
-        if (isInteger && scale > 0) {
-            y = Math.round(y * scale) / scale;
+        if (isInteger && safeScale > 0) {
+            y = Math.round(y * safeScale) / safeScale;
         }
         out[i] = y;
     }
@@ -162,7 +174,7 @@ function attachStepEditor(node, config) {
 
     hideBackingWidget(backingWidget);
 
-    let currentSteps = Math.max(1, Math.round(getSteps()));
+    let currentSteps = clampSteps(getSteps(), 20);
     let values = resampleToSteps(
         parseCurvePoints(backingWidget.value, defaultPoints),
         currentSteps,
@@ -182,6 +194,7 @@ function attachStepEditor(node, config) {
         "display: flex",
         "flex-direction: column",
         "width: 100%",
+        "height: 100%",
         "min-height: 174px",
         "box-sizing: border-box",
         "overflow: hidden",
@@ -204,6 +217,7 @@ function attachStepEditor(node, config) {
         "font-size: 11px",
         "color: #d8dee9",
         "min-width: 0",
+        "flex-shrink: 0",
     ].join(";");
 
     const titleEl = document.createElement("span");
@@ -279,17 +293,29 @@ function attachStepEditor(node, config) {
     header.appendChild(presetWrap);
     header.appendChild(presetSelect);
 
-    // Canvas
-    const canvas = document.createElement("canvas");
-    canvas.style.cssText = [
+    // Canvas (wrapped in a flex-growing container so vertical node resizing scales the plot cleanly)
+    const canvasWrap = document.createElement("div");
+    canvasWrap.style.cssText = [
+        "position: relative",
+        "flex: 1 1 114px",
+        "min-height: 114px",
         "width: 100%",
-        "height: 114px",
-        "display: block",
-        "cursor: pointer",
+        "overflow: hidden",
         "border-radius: 4px",
         "background: #12151a",
+    ].join(";");
+
+    const canvas = document.createElement("canvas");
+    canvas.style.cssText = [
+        "position: absolute",
+        "inset: 0",
+        "width: 100%",
+        "height: 100%",
+        "display: block",
+        "cursor: pointer",
         "touch-action: none",
     ].join(";");
+    canvasWrap.appendChild(canvas);
 
     // Footer: Step inspector (type exact value) + optional Snap Y control
     const footer = document.createElement("div");
@@ -301,6 +327,7 @@ function attachStepEditor(node, config) {
         "font-size: 10px",
         "color: #aeb7c4",
         "min-width: 0",
+        "flex-shrink: 0",
     ].join(";");
 
     const stepLabel = document.createElement("span");
@@ -366,14 +393,17 @@ function attachStepEditor(node, config) {
     footer.appendChild(hintEl);
 
     container.appendChild(header);
-    container.appendChild(canvas);
+    container.appendChild(canvasWrap);
     container.appendChild(footer);
 
     // --- Coordinate helpers (zoom-accurate!) ---
     const PAD = { left: 30, right: 8, top: 8, bottom: 18 };
 
     function getCssSize() {
-        return [canvas.clientWidth || 280, canvas.clientHeight || 114];
+        return [
+            canvasWrap.clientWidth || canvas.clientWidth || 280,
+            canvasWrap.clientHeight || canvas.clientHeight || 114,
+        ];
     }
 
     function getPlotRect(w, h) {
@@ -709,6 +739,7 @@ function attachStepEditor(node, config) {
         hideOnZoom: false,
         getMinHeight: () => 200,
     });
+    domWidget.serialize = false;
     domWidget.computeSize = (width) => [Math.max(240, width || 240), 200];
 
     const backingIdx = node.widgets.indexOf(backingWidget);
@@ -732,12 +763,13 @@ function attachStepEditor(node, config) {
         draw();
     });
     resizeObserver.observe(container);
+    resizeObserver.observe(canvasWrap);
     updateResponsiveLayout();
     requestAnimationFrame(draw);
 
     return {
         syncFromWidget() {
-            currentSteps = Math.max(1, Math.round(getSteps()));
+            currentSteps = clampSteps(getSteps(), 20);
             values = resampleToSteps(
                 parseCurvePoints(backingWidget.value, defaultPoints),
                 currentSteps,
@@ -748,7 +780,7 @@ function attachStepEditor(node, config) {
             draw();
         },
         onStepsOrScaleChanged() {
-            const nextSteps = Math.max(1, Math.round(getSteps()));
+            const nextSteps = clampSteps(getSteps(), 20);
             if (nextSteps !== currentSteps) {
                 const pts = parseCurvePoints(backingWidget.value, defaultPoints);
                 currentSteps = nextSteps;
@@ -765,12 +797,17 @@ function attachStepEditor(node, config) {
             draw();
         },
         redraw: draw,
+        destroy() {
+            resizeObserver.disconnect();
+        },
     };
 }
 
 function getGraphLink(graph, linkId) {
-    if (!graph || linkId == null || !graph.links) return null;
-    if (typeof graph.links.get === "function") return graph.links.get(linkId);
+    if (!graph || linkId == null) return null;
+    if (typeof graph.getLink === "function") return graph.getLink(linkId) ?? null;
+    if (!graph.links) return null;
+    if (typeof graph.links.get === "function") return graph.links.get(linkId) ?? null;
     return graph.links[linkId] ?? null;
 }
 
@@ -782,26 +819,121 @@ function registerUpstreamListener(widget, listener) {
     if (!listeners) {
         listeners = new Set();
         _hookedUpstreamWidgets.set(widget, listeners);
-        const origCb = widget.callback;
-        widget.callback = function (...args) {
-            const res = origCb ? origCb.apply(this, args) : undefined;
-            for (const fn of listeners) fn();
-            return res;
-        };
+        try {
+            const origCb = widget.callback;
+            widget.callback = function (...args) {
+                const res = origCb ? origCb.apply(this, args) : undefined;
+                for (const fn of listeners) fn();
+                return res;
+            };
+        } catch {
+            // Some views (e.g. PromotedWidgetView) may have read-only callback getters;
+            // the periodic sync poll handles updates for those widgets.
+        }
     }
     listeners.add(listener);
 }
 
+function findEnclosingSubgraphNode(targetGraph) {
+    if (!targetGraph || targetGraph.isRootGraph !== false) return null;
+    const root = targetGraph.rootGraph || app.graph;
+    if (!root) return null;
+
+    const stack = [root];
+    const seen = new Set();
+    while (stack.length > 0) {
+        const g = stack.pop();
+        if (!g || seen.has(g)) continue;
+        seen.add(g);
+        const nodes = g.nodes || g._nodes || [];
+        for (const n of nodes) {
+            if (!n) continue;
+            const sub = n.subgraph;
+            if (sub === targetGraph || (sub && targetGraph.id && sub.id === targetGraph.id)) {
+                return { parentGraph: g, subgraphNode: n };
+            }
+            if (sub) {
+                stack.push(sub);
+            }
+        }
+    }
+    return null;
+}
+
+function isNumericWidget(w) {
+    return (
+        w &&
+        w.value !== undefined &&
+        w.value !== null &&
+        w.value !== "" &&
+        typeof w.value !== "boolean" &&
+        Number.isFinite(Number(w.value))
+    );
+}
+
 function resolveUpstreamNumeric(node, inputName, fallback, onUpstreamChange) {
-    const graph = node.graph || app.graph;
+    const nodeGraph = node.graph || app.graph;
+    let currentGraph = nodeGraph;
     const inp = node.inputs?.find((i) => i.name === inputName);
-    if (inp && inp.link != null && graph) {
-        let link = getGraphLink(graph, inp.link);
+    const isSeedLike = (w) => inputName !== "seed" && typeof w?.name === "string" && /seed/i.test(w.name);
+
+    if (inp && inp.link != null && currentGraph) {
+        let link = getGraphLink(currentGraph, inp.link);
         const visited = new Set();
-        for (let depth = 0; depth < 12 && link; depth++) {
-            const origin = graph.getNodeById?.(link.origin_id);
-            if (!origin || visited.has(origin.id)) break;
-            visited.add(origin.id);
+        for (let depth = 0; depth < 24 && link && currentGraph; depth++) {
+            // Crossing out of a subgraph via its SubgraphInputNode (id === -10)
+            if (currentGraph.inputNode && link.origin_id === currentGraph.inputNode.id) {
+                const enclosing = findEnclosingSubgraphNode(currentGraph);
+                if (!enclosing) break;
+                const { parentGraph, subgraphNode } = enclosing;
+                const innerSlot =
+                    currentGraph.inputNode.slots?.[link.origin_slot] ||
+                    currentGraph.inputs?.[link.origin_slot];
+                const outerInput =
+                    (innerSlot && subgraphNode.inputs?.find((i) => i._subgraphSlot === innerSlot)) ||
+                    (innerSlot && subgraphNode.inputs?.find((i) => i.name === innerSlot.name)) ||
+                    subgraphNode.inputs?.[link.origin_slot];
+
+                if (outerInput && outerInput.link != null) {
+                    currentGraph = parentGraph;
+                    link = getGraphLink(parentGraph, outerInput.link);
+                    continue;
+                }
+
+                // Not externally linked: check the bound slot widget or promoted widget on the outer SubgraphNode
+                const boundW = outerInput?._widget || outerInput?.widget;
+                if (isNumericWidget(boundW)) {
+                    if (onUpstreamChange) registerUpstreamListener(boundW, onUpstreamChange);
+                    return Number(boundW.value);
+                }
+
+                if (Array.isArray(subgraphNode.widgets)) {
+                    const candidateNames = [
+                        outerInput?.widget?.name,
+                        outerInput?.name,
+                        innerSlot?.name,
+                        inputName,
+                    ].filter(Boolean);
+                    const outerW =
+                        subgraphNode.widgets.find(
+                            (w) =>
+                                w &&
+                                String(w.sourceNodeId) === String(node.id) &&
+                                w.sourceWidgetName === inputName &&
+                                isNumericWidget(w)
+                        ) ||
+                        subgraphNode.widgets.find((w) => candidateNames.includes(w.name) && isNumericWidget(w));
+                    if (outerW) {
+                        if (onUpstreamChange) registerUpstreamListener(outerW, onUpstreamChange);
+                        return Number(outerW.value);
+                    }
+                }
+                break;
+            }
+
+            const origin = currentGraph.getNodeById?.(link.origin_id);
+            if (!origin || visited.has(origin)) break;
+            visited.add(origin);
 
             // Follow pass-through / reroute nodes (no widgets, single connected input)
             const hasWidgets = Array.isArray(origin.widgets) && origin.widgets.length > 0;
@@ -809,21 +941,32 @@ function resolveUpstreamNumeric(node, inputName, fallback, onUpstreamChange) {
                 origin.type === "Reroute" ||
                 (!hasWidgets && origin.inputs?.length === 1 && origin.inputs[0].link != null)
             ) {
-                link = getGraphLink(graph, origin.inputs[0].link);
+                link = getGraphLink(currentGraph, origin.inputs[0].link);
                 continue;
             }
 
+            // Stepping into an upstream SubgraphNode's output
+            if (origin.isSubgraphNode?.() && origin.subgraph) {
+                const resolved = origin.resolveSubgraphOutputLink?.(link.origin_slot);
+                if (resolved?.link) {
+                    currentGraph = origin.subgraph;
+                    link = resolved.link;
+                    continue;
+                }
+            }
+
             if (hasWidgets) {
-                const isNum = (w) => w && w.value !== undefined && w.value !== null && w.value !== "" && Number.isFinite(Number(w.value));
                 let targetW =
-                    origin.widgets.find((w) => w.name === inputName && isNum(w)) ||
-                    origin.widgets.find((w) => ["value", "int", "float", "number", "Value", "Xi"].includes(w.name) && isNum(w));
+                    origin.widgets.find((w) => w.name === inputName && isNumericWidget(w)) ||
+                    origin.widgets.find(
+                        (w) => ["value", "int", "float", "number", "Value", "Xi"].includes(w.name) && isNumericWidget(w)
+                    );
                 if (!targetW) {
                     const slotWidget = origin.widgets[link.origin_slot];
-                    if (isNum(slotWidget)) targetW = slotWidget;
+                    if (isNumericWidget(slotWidget) && !isSeedLike(slotWidget)) targetW = slotWidget;
                 }
                 if (!targetW) {
-                    const numericWidgets = origin.widgets.filter(isNum);
+                    const numericWidgets = origin.widgets.filter((w) => isNumericWidget(w) && !isSeedLike(w));
                     if (numericWidgets.length === 1) targetW = numericWidgets[0];
                 }
                 if (targetW) {
@@ -835,8 +978,33 @@ function resolveUpstreamNumeric(node, inputName, fallback, onUpstreamChange) {
         }
     }
 
+    // If this node is inside a subgraph and its widget was promoted onto an enclosing SubgraphNode
+    // without an internal link, check enclosing SubgraphNodes so exterior edits stay in sync.
+    if (nodeGraph && nodeGraph.isRootGraph === false) {
+        let g = nodeGraph;
+        for (let depth = 0; depth < 12; depth++) {
+            const enclosing = findEnclosingSubgraphNode(g);
+            if (!enclosing) break;
+            const { parentGraph, subgraphNode } = enclosing;
+            if (Array.isArray(subgraphNode.widgets)) {
+                const promotedW = subgraphNode.widgets.find(
+                    (w) =>
+                        w &&
+                        String(w.sourceNodeId) === String(node.id) &&
+                        w.sourceWidgetName === inputName &&
+                        isNumericWidget(w)
+                );
+                if (promotedW) {
+                    if (onUpstreamChange) registerUpstreamListener(promotedW, onUpstreamChange);
+                    return Number(promotedW.value);
+                }
+            }
+            g = parentGraph;
+        }
+    }
+
     const localW = node.widgets?.find((x) => x.name === inputName);
-    if (localW && Number.isFinite(Number(localW.value))) {
+    if (isNumericWidget(localW)) {
         return Number(localW.value);
     }
     return fallback;
@@ -852,9 +1020,15 @@ app.registerExtension({
             const r = origOnNodeCreated ? origOnNodeCreated.apply(this, arguments) : undefined;
 
             const notifyUpstream = () => this._srpSyncUpstream?.();
-            const getSteps = () => Math.max(1, Math.round(resolveUpstreamNumeric(this, "steps", 20, notifyUpstream)));
-            const getMaxSubsteps = () => Math.max(0, Math.round(resolveUpstreamNumeric(this, "max_substeps", 3, notifyUpstream)));
-            const getPerturbScale = () => Math.max(0, resolveUpstreamNumeric(this, "perturb_strength_scale", 1.0, notifyUpstream));
+            const getSteps = () => clampSteps(resolveUpstreamNumeric(this, "steps", 20, notifyUpstream), 20);
+            const getMaxSubsteps = () => {
+                const num = Number(resolveUpstreamNumeric(this, "max_substeps", 3, notifyUpstream));
+                return Number.isFinite(num) ? Math.max(0, Math.min(MAX_SUBSTEPS, Math.round(num))) : 3;
+            };
+            const getPerturbScale = () => {
+                const num = Number(resolveUpstreamNumeric(this, "perturb_strength_scale", 1.0, notifyUpstream));
+                return Number.isFinite(num) ? Math.max(0, Math.min(MAX_PERTURB_SCALE, num)) : 1.0;
+            };
 
             const subEditor = attachStepEditor(this, {
                 backingWidgetName: "substeps_curve",
@@ -921,14 +1095,41 @@ app.registerExtension({
             }
 
             this.setSize([Math.max(this.size[0], 380), Math.max(this.size[1], 720)]);
+
+            // Lightweight sync poll so edits on outer SubgraphNodes, promoted widgets, or
+            // exterior nodes update the editors even when this node's own onDrawForeground isn't running.
+            if (this._srpPollTimer) clearInterval(this._srpPollTimer);
+            this._srpPollTimer = setInterval(() => {
+                if (!this.graph) return;
+                try {
+                    this._srpSyncUpstream?.();
+                } catch {
+                    // ignore transient graph states while editing/loading
+                }
+            }, 250);
+
             return r;
+        };
+
+        const origOnRemoved = nodeType.prototype.onRemoved;
+        nodeType.prototype.onRemoved = function () {
+            if (this._srpPollTimer) {
+                clearInterval(this._srpPollTimer);
+                this._srpPollTimer = null;
+            }
+            this._srpEditors?.forEach((ed) => ed.destroy?.());
+            return origOnRemoved ? origOnRemoved.apply(this, arguments) : undefined;
         };
 
         const origOnConfigure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function () {
             const r = origOnConfigure ? origOnConfigure.apply(this, arguments) : undefined;
-            this._srpEditors?.forEach((ed) => ed.syncFromWidget());
-            this._srpSyncUpstream?.();
+            try {
+                this._srpEditors?.forEach((ed) => ed.syncFromWidget());
+                this._srpSyncUpstream?.();
+            } catch (err) {
+                console.warn("[SelfRefiningSamplerPlus] Failed to sync editors on configure:", err);
+            }
             return r;
         };
 
