@@ -4,7 +4,6 @@ import torch
 from tqdm.auto import tqdm
 
 import comfy.model_sampling
-from comfy.k_diffusion.sampling import to_d
 from comfy.nested_tensor import NestedTensor
 
 
@@ -138,6 +137,16 @@ def _randn_like(x, generator):
     return torch.randn(x.shape, device="cpu", generator=generator).to(x)
 
 
+def _lerp_state(a, b, weight):
+    """Fused linear interpolation a + weight * (b - a), supporting NestedTensor."""
+    if _is_nested(a):
+        return NestedTensor([
+            torch.lerp(ta, tb, weight)
+            for ta, tb in zip(a.tensors, b.tensors)
+        ])
+    return torch.lerp(a, b, weight)
+
+
 def _perturb_tensor(x_cur, denoised, sigma, noise, strength, is_const, sigma_eff=None):
     """Perturbation operator supporting both partial (0..1) and sigma-boosted (>1) strengths.
 
@@ -149,24 +158,27 @@ def _perturb_tensor(x_cur, denoised, sigma, noise, strength, is_const, sigma_eff
     - strength > 1.0: Restart-style sigma boost to sigma_eff = min(sigma_max, sigma * strength)
         with full fresh unit-variance noise at sigma_eff.
     """
-    target_sigma = sigma_eff if sigma_eff is not None else sigma
+    target_sigma_f = float(sigma_eff if sigma_eff is not None else sigma)
     if strength >= 1.0 - 1e-6:
         if is_const:
-            return (1.0 - target_sigma) * denoised + target_sigma * noise
-        return denoised + target_sigma * noise
+            return torch.lerp(denoised, noise, target_sigma_f)
+        return torch.add(denoised, noise, alpha=target_sigma_f)
 
-    if strength <= 1e-6 or float(sigma) <= 1e-8:
+    sigma_f = float(sigma)
+    if strength <= 1e-6 or sigma_f <= 1e-8:
         return x_cur
 
     keep = math.sqrt(max(0.0, 1.0 - strength * strength))
     if is_const:
-        eps_cur = (x_cur - (1.0 - sigma) * denoised) / sigma
-        eps_mix = keep * eps_cur + strength * noise
-        return (1.0 - sigma) * denoised + sigma * eps_mix
-    else:
-        eps_cur = (x_cur - denoised) / sigma
-        eps_mix = keep * eps_cur + strength * noise
-        return denoised + sigma * eps_mix
+        # Algebraically equivalent to (1 - s) * denoised + s * (keep * eps_cur + strength * noise)
+        # without dividing/multiplying by sigma or allocating intermediate eps tensors.
+        out = x_cur.mul(keep)
+        out.add_(denoised, alpha=(1.0 - keep) * (1.0 - sigma_f))
+        out.add_(noise, alpha=sigma_f * strength)
+        return out
+    out = torch.lerp(denoised, x_cur, keep)
+    out.add_(noise, alpha=sigma_f * strength)
+    return out
 
 
 def _perturb_state(x_cur, denoised, sigma, generator, strength, is_const, sigma_eff=None):
@@ -181,12 +193,7 @@ def _perturb_state(x_cur, denoised, sigma, generator, strength, is_const, sigma_
 
 def _reproject_to_sigma(x_boost, denoised, sigma_eff, sigma):
     """Deterministically project a boosted-sigma state back to sigma along the ODE line."""
-    if _is_nested(x_boost):
-        return NestedTensor([
-            xb + (sigma - sigma_eff) * to_d(xb, sigma_eff, dn)
-            for xb, dn in zip(x_boost.tensors, denoised.tensors)
-        ])
-    return x_boost + (sigma - sigma_eff) * to_d(x_boost, sigma_eff, denoised)
+    return _lerp_state(denoised, x_boost, float(sigma) / float(sigma_eff))
 
 
 class _CachedFirstEvalModel:
@@ -242,9 +249,9 @@ def _run_base_sampler_segment(base_sampler, model, x, sigmas_slice, step_offset,
 
 def _compute_uncertainty(diff, metric):
     if metric == "l2_norm":
-        return torch.sqrt(torch.sum(diff ** 2, dim=1)) / diff.shape[1]
-    # Paper Eq. (10): channel-averaged L1 norm
-    return diff.abs().mean(dim=1)
+        return torch.linalg.vector_norm(diff, ord=2, dim=1).div_(diff.shape[1])
+    # Paper Eq. (10): channel-averaged L1 norm (in-place abs on temporary diff tensor)
+    return diff.abs_().mean(dim=1)
 
 
 def sample_selfrefine_plus(
@@ -291,14 +298,17 @@ def sample_selfrefine_plus(
         default_val=1.0,
     )
 
+    # Hoist sigmas to Python floats once to avoid per-step GPU->CPU syncs
+    sigmas_cpu = sigmas.detach().to("cpu", dtype=torch.float64).tolist()
+
     if verbose:
         tqdm.write(f"[SelfRefine+] total_steps={total_steps}, base_sampler={getattr(getattr(base_sampler, 'sampler_function', None), '__name__', 'euler')}")
         for idx in range(total_steps):
             if substeps_plan[idx] > 0 and perturb_plan[idx] > 1e-6:
-                tqdm.write(f"  step {idx:2d} (sigma={float(sigmas[idx]):.4f}): substeps={substeps_plan[idx]}, perturb={perturb_plan[idx]:.3f}")
+                tqdm.write(f"  step {idx:2d} (sigma={sigmas_cpu[idx]:.4f}): substeps={substeps_plan[idx]}, perturb={perturb_plan[idx]:.3f}")
 
     sigma_in = x.new_ones([x.shape[0]])
-    is_const = _is_const_flow_matching(model, sigmas[0])
+    is_const = _is_const_flow_matching(model, sigmas_cpu[0])
     sigma_max = _get_sigma_max(model, is_const)
 
     if seed is not None:
@@ -313,7 +323,8 @@ def sample_selfrefine_plus(
         while i < total_steps:
             num_substeps = substeps_plan[i]
             p_strength = perturb_plan[i]
-            use_refine = num_substeps > 0 and p_strength > 1e-6 and float(sigmas[i]) > 1e-8
+            sigma_f = sigmas_cpu[i]
+            use_refine = num_substeps > 0 and p_strength > 1e-6 and sigma_f > 1e-8
 
             # Fast path for contiguous unrefined spans when using an external base_sampler:
             # Running the whole unrefined span in one call preserves multistep history
@@ -321,7 +332,7 @@ def sample_selfrefine_plus(
             if not use_refine and base_sampler is not None:
                 span_end = i + 1
                 while span_end < total_steps:
-                    if substeps_plan[span_end] > 0 and perturb_plan[span_end] > 1e-6 and float(sigmas[span_end]) > 1e-8:
+                    if substeps_plan[span_end] > 0 and perturb_plan[span_end] > 1e-6 and sigmas_cpu[span_end] > 1e-8:
                         break
                     span_end += 1
 
@@ -341,6 +352,7 @@ def sample_selfrefine_plus(
                 continue
 
             sigma, sigma_next = sigmas[i], sigmas[i + 1]
+            sigma_next_f = sigmas_cpu[i + 1]
 
             if not use_refine:
                 # Default Euler step (no refinement)
@@ -348,11 +360,10 @@ def sample_selfrefine_plus(
                 denoised = model(x, sigma * sigma_in, **extra_args)
                 if callback is not None:
                     callback({"x": x, "i": i, "sigma": sigma, "sigma_hat": sigma, "denoised": denoised})
-                if float(sigma_next) == 0.0:
+                if sigma_next_f == 0.0 or sigma_f <= 1e-8:
                     x = denoised
                 else:
-                    d = to_d(x, sigma, denoised)
-                    x = x + (sigma_next - sigma) * d
+                    x = _lerp_state(denoised, x, sigma_next_f / sigma_f)
                 pbar.update(1)
                 i += 1
                 continue
@@ -368,14 +379,14 @@ def sample_selfrefine_plus(
             nested = _is_nested(x)
 
             # When p_strength > 1.0, boost noise level to sigma_eff (Restart-style) while staying <= sigma_max
-            sigma_f = float(sigma)
             if p_strength > 1.0 + 1e-6:
                 cap = min(sigma_max, 0.999) if is_const else sigma_max
-                sigma_eff_val = max(sigma_f, min(cap, sigma_f * p_strength))
-                sigma_eff = sigma.new_tensor(sigma_eff_val)
+                sigma_eff_f = max(sigma_f, min(cap, sigma_f * p_strength))
+                sigma_eff = sigma.new_tensor(sigma_eff_f)
             else:
+                sigma_eff_f = sigma_f
                 sigma_eff = sigma
-            use_sigma_boost = float(sigma_eff) > sigma_f + 1e-6
+            use_sigma_boost = sigma_eff_f > sigma_f + 1e-6
 
             for ii in range(m):
                 pbar.set_description(f"SelfRefine+ {i}/{total_steps} (sub {ii + 1}/{m}, p={p_strength:.2f})")
@@ -385,16 +396,18 @@ def sample_selfrefine_plus(
                 if ii == 0:
                     x_model_in = x
                     eval_sigma = sigma
+                    eval_sigma_f = sigma_f
                 else:
                     eval_sigma = sigma_eff if use_sigma_boost else sigma
+                    eval_sigma_f = sigma_eff_f if use_sigma_boost else sigma_f
                     x_model_in = _perturb_state(
                         prev_x_in_full,
                         prev_denoised_full,
-                        sigma,
+                        sigma_f,
                         generator,
                         p_strength,
                         is_const,
-                        sigma_eff=eval_sigma,
+                        sigma_eff=eval_sigma_f,
                     )
 
                 denoised = model(x_model_in, eval_sigma * sigma_in, **extra_args)
@@ -402,7 +415,7 @@ def sample_selfrefine_plus(
                 # If we perturbed to a boosted sigma_eff > sigma, re-project back to sigma
                 # so x_in lives at exact noise level sigma for masking and base_sampler stepping.
                 if ii > 0 and use_sigma_boost:
-                    x_in = _reproject_to_sigma(x_model_in, denoised, eval_sigma, sigma)
+                    x_in = _reproject_to_sigma(x_model_in, denoised, eval_sigma_f, sigma_f)
                 else:
                     x_in = x_model_in
 
@@ -425,21 +438,22 @@ def sample_selfrefine_plus(
                     certain_mask = uncertainty < uncertainty_threshold
 
                     if prev_certain_mask is not None:
-                        certain_mask = certain_mask | prev_certain_mask
+                        certain_mask |= prev_certain_mask
 
-                    certain_ratio = float(certain_mask.sum()) / max(1, certain_mask.numel())
-                    if verbose:
-                        tqdm.write(
-                            f"  step {i} sub {ii + 1}/{m}: unc=[{float(uncertainty.min()):.4f}, {float(uncertainty.max()):.4f}], "
-                            f"certain={certain_ratio:.4f}"
-                        )
+                    # Only sync certain_ratio to CPU when early-exit can still trigger or verbose logging is enabled
+                    if ii + 1 < m or verbose:
+                        certain_ratio = certain_mask.count_nonzero().item() / max(1, certain_mask.numel())
+                        if verbose:
+                            tqdm.write(
+                                f"  step {i} sub {ii + 1}/{m}: unc=[{uncertainty.min().item():.4f}, {uncertainty.max().item():.4f}], "
+                                f"certain={certain_ratio:.4f}"
+                            )
+                        if certain_ratio > certain_percentage:
+                            is_certain = True
 
-                    if certain_ratio > certain_percentage:
-                        is_certain = True
-
-                    certain_mask_f = certain_mask.to(dtype=denoised_video.dtype).unsqueeze(1)
-                    x_in_video = certain_mask_f * prev_x_in_video + (1.0 - certain_mask_f) * x_in_video
-                    denoised_video = certain_mask_f * prev_denoised_video + (1.0 - certain_mask_f) * denoised_video
+                    mask_unsq = certain_mask.unsqueeze(1)
+                    x_in_video = torch.where(mask_unsq, prev_x_in_video, x_in_video)
+                    denoised_video = torch.where(mask_unsq, prev_denoised_video, denoised_video)
 
                     if use_video_split:
                         x_in_full = x_in.clone()
@@ -462,13 +476,12 @@ def sample_selfrefine_plus(
                     prev_x_in_full = x_in
 
             # --- Advance sigma_i -> sigma_{i+1} from refined (prev_x_in_full, prev_denoised_full) ---
-            if float(sigma_next) == 0.0:
+            if sigma_next_f == 0.0 or sigma_f <= 1e-8:
                 x = prev_denoised_full
             elif base_sampler is None:
-                d = to_d(prev_x_in_full, sigma, prev_denoised_full)
-                x = prev_x_in_full + (sigma_next - sigma) * d
+                x = _lerp_state(prev_denoised_full, prev_x_in_full, sigma_next_f / sigma_f)
             else:
-                cached_model = _CachedFirstEvalModel(model, prev_x_in_full, sigma, prev_denoised_full)
+                cached_model = _CachedFirstEvalModel(model, prev_x_in_full, sigma_f, prev_denoised_full)
                 # Callback already fired during P&P for step i; avoid duplicate preview spam
                 x = _run_base_sampler_segment(
                     base_sampler,
