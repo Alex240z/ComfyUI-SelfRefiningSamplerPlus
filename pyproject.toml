@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-selfrefiningsamplerplus"
 description = "Enhanced Self-Refining Video/Image Sampler (arXiv:2601.18577) with interactive per-step substeps and perturbation strength editors plus pluggable base sampler."
-version = "1.0.2"
+version = "1.1.0"
 license = { file = "LICENSE" }
 dependencies = []
 

@@ -98,6 +98,16 @@ class SamplerSelfRefinePlus(io.ComfyNode):
                     default=False,
                     tooltip="Log per-step schedule and uncertainty statistics to the console.",
                 ),
+                io.Combo.Input(
+                    "variance_preservation",
+                    options=["off", "match_denoised", "match_latent", "match_both"],
+                    default="off",
+                    tooltip=(
+                        "Prevent contrast/saturation washout across P&P substeps by matching per-channel std "
+                        "to substep 0: off (original), match_denoised (restore denoised contrast), "
+                        "match_latent (keep re-noised latent on sigma's variance shell), or match_both."
+                    ),
+                ),
                 io.Sampler.Input(
                     "sampler",
                     optional=True,
@@ -128,6 +138,7 @@ class SamplerSelfRefinePlus(io.ComfyNode):
         certain_percentage,
         seed,
         verbose,
+        variance_preservation="off",
         sampler=None,
         latent=None,
     ) -> io.NodeOutput:
@@ -149,6 +160,7 @@ class SamplerSelfRefinePlus(io.ComfyNode):
                 "verbose": bool(verbose),
                 "video_shape": video_shape,
                 "seed": int(seed),
+                "variance_preservation": variance_preservation,
             },
         )
         return io.NodeOutput(out_sampler)

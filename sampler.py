@@ -254,6 +254,37 @@ def _compute_uncertainty(diff, metric):
     return diff.abs_().mean(dim=1)
 
 
+def _channel_std(tensor):
+    """Per-channel standard deviation over all non-(batch, channel) dims in float32."""
+    if _is_nested(tensor):
+        return [_channel_std(t) for t in tensor.tensors]
+    if tensor.ndim <= 2:
+        return None
+    dims = tuple(range(2, tensor.ndim))
+    return tensor.float().std(dim=dims, keepdim=True, unbiased=False)
+
+
+def _match_channel_std(tensor, ref_std, clamp_min=0.5, clamp_max=2.0):
+    """Rescale per-channel deviations around each channel's mean to match `ref_std`."""
+    if ref_std is None:
+        return tensor
+    if _is_nested(tensor):
+        return NestedTensor([
+            _match_channel_std(t, r, clamp_min=clamp_min, clamp_max=clamp_max)
+            for t, r in zip(tensor.tensors, ref_std)
+        ])
+    if tensor.ndim <= 2:
+        return tensor
+    dims = tuple(range(2, tensor.ndim))
+    t_f = tensor.float()
+    mean = t_f.mean(dim=dims, keepdim=True)
+    centered = t_f - mean
+    cur_std = centered.pow(2).mean(dim=dims, keepdim=True).sqrt()
+    scale = (ref_std / cur_std.clamp_min(1e-6)).clamp(clamp_min, clamp_max)
+    scale = torch.where(cur_std > 1e-6, scale, torch.ones_like(scale))
+    return (mean + centered * scale).to(dtype=tensor.dtype)
+
+
 def sample_selfrefine_plus(
     model,
     x,
@@ -272,6 +303,7 @@ def sample_selfrefine_plus(
     verbose=False,
     video_shape=None,
     seed=None,
+    variance_preservation="off",
 ):
     extra_args = {} if extra_args is None else extra_args
     total_steps = len(sigmas) - 1
@@ -378,6 +410,11 @@ def sample_selfrefine_plus(
             is_certain = False
             nested = _is_nested(x)
 
+            vp_match_denoised = variance_preservation in ("match_denoised", "match_both")
+            vp_match_latent = variance_preservation in ("match_latent", "match_both")
+            ref_x_std = _channel_std(x) if vp_match_latent else None
+            ref_denoised_std = None
+
             # When p_strength > 1.0, boost noise level to sigma_eff (Restart-style) while staying <= sigma_max
             if p_strength > 1.0 + 1e-6:
                 cap = min(sigma_max, 0.999) if is_const else sigma_max
@@ -409,13 +446,23 @@ def sample_selfrefine_plus(
                         is_const,
                         sigma_eff=eval_sigma_f,
                     )
+                    if vp_match_latent and not use_sigma_boost:
+                        x_model_in = _match_channel_std(x_model_in, ref_x_std)
 
                 denoised = model(x_model_in, eval_sigma * sigma_in, **extra_args)
+
+                if vp_match_denoised:
+                    if ii == 0:
+                        ref_denoised_std = _channel_std(denoised)
+                    else:
+                        denoised = _match_channel_std(denoised, ref_denoised_std)
 
                 # If we perturbed to a boosted sigma_eff > sigma, re-project back to sigma
                 # so x_in lives at exact noise level sigma for masking and base_sampler stepping.
                 if ii > 0 and use_sigma_boost:
                     x_in = _reproject_to_sigma(x_model_in, denoised, eval_sigma_f, sigma_f)
+                    if vp_match_latent:
+                        x_in = _match_channel_std(x_in, ref_x_std)
                 else:
                     x_in = x_model_in
 
